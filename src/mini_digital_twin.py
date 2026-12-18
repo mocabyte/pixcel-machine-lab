@@ -9,14 +9,24 @@ Started from a bad pose it locks into a wrong one. The global step finds a
 rough pose from shape features first; ICP then makes it precise.
 
 Run:
-  python src/mini_digital_twin.py
+  python src/mini_digital_twin.py                        demo with data/elephant.ply
+  python src/mini_digital_twin.py --skip-global          experiment: ICP alone, from a bad start
+  python src/mini_digital_twin.py --a before.ply --b after.ply     your own two scans
+  python src/mini_digital_twin.py --voxel 0.1            coarser grid, fewer points
+  python src/mini_digital_twin.py --no-view              no 3D windows, only numbers and files
+
+Each 3D window shows one step. Close it to continue. The merged cloud, the
+mesh and the change map are saved to output/.
 """
 
+import argparse
 import copy
+from pathlib import Path
+
 import numpy as np
 import open3d as o3d
 
-from common import DATA_DIR
+from common import DATA_DIR, output_path
 
 # =========================
 # EDIT PATHS HERE
@@ -170,10 +180,33 @@ def change_map(
     return colored
 
 
+def parse_args():
+    ap = argparse.ArgumentParser(description="Two scans of one scene: align, merge, mesh, compare.")
+    ap.add_argument("--a", type=Path, default=A_PATH, help="first scan (default: data/elephant.ply)")
+    ap.add_argument("--b", type=Path, default=B_PATH, help="second scan (default: a moved, changed copy of the first)")
+    ap.add_argument("--voxel", type=float, default=VOXEL, help=f"grid cell size for downsampling (default {VOXEL})")
+    ap.add_argument("--skip-global", action="store_true", help="experiment: start ICP from the raw pose")
+    ap.add_argument("--no-view", action="store_true", help="do not open 3D windows")
+    return ap.parse_args()
+
+
 def main():
+    global VOXEL, NORMAL_RADIUS, ICP_MAX_CORR, CHANGE_THRESH, FPFH_RADIUS, RANSAC_DIST
+    args = parse_args()
+    if args.voxel != VOXEL:
+        # every distance in the pipeline is a multiple of the cell size
+        k = args.voxel / VOXEL
+        VOXEL, NORMAL_RADIUS, ICP_MAX_CORR = args.voxel, NORMAL_RADIUS * k, ICP_MAX_CORR * k
+        CHANGE_THRESH, FPFH_RADIUS, RANSAC_DIST = CHANGE_THRESH * k, FPFH_RADIUS * k, RANSAC_DIST * k
+
+    def view(geometries):
+        if not args.no_view:
+            o3d.visualization.draw_geometries(geometries)
+
     # 1) Load
-    A_raw = load_pcd(str(A_PATH))
-    B_raw = load_pcd(str(B_PATH)) if B_PATH else make_demo_scan(A_raw)
+    A_raw = load_pcd(str(args.a))
+    B_raw = load_pcd(str(args.b)) if args.b else make_demo_scan(A_raw)
+    print(f"Raw points: A {len(A_raw.points):,} | B {len(B_raw.points):,}")
 
     # 2) Preprocess
     A = preprocess(A_raw, VOXEL, NB_NEIGHBORS, STD_RATIO, NORMAL_RADIUS, NORMAL_MAX_NN)
@@ -181,41 +214,56 @@ def main():
 
     A.paint_uniform_color([0.9, 0.6, 0.1])   # A = orange
     B.paint_uniform_color([0.1, 0.5, 0.9])   # B = blue
-    print(f"A points: {len(A.points)} | B points: {len(B.points)}")
+    print(f"After downsampling (cell {VOXEL}): A {len(A.points):,} | B {len(B.points):,}")
     print("VIEW: A + B (before ICP)")
-    o3d.visualization.draw_geometries([A, B])
+    view([A, B])
 
     # 3a) Global registration: rough pose from shape features
-    rough = global_register(B, A)
-    print(f"Global fitness={rough.fitness:.4f}, rmse={rough.inlier_rmse:.4f}")
+    if args.skip_global:
+        start = np.eye(4)
+        print("Global registration skipped: ICP starts from the raw pose.")
+    else:
+        rough = global_register(B, A)
+        start = rough.transformation
+        print(f"Global fitness={rough.fitness:.4f}, rmse={rough.inlier_rmse:.4f}")
 
-    # 3b) ICP: refine B -> A, starting from the rough pose
-    reg = icp_register(B, A, ICP_MAX_CORR, init=rough.transformation)
+    # 3b) ICP: refine B -> A, starting from that pose
+    reg = icp_register(B, A, ICP_MAX_CORR, init=start)
     print(f"ICP fitness={reg.fitness:.4f}, rmse={reg.inlier_rmse:.4f}")
-    # Experiment: replace init=rough.transformation with np.eye(4) and compare
+    print("Fitness is the share of B's points that found a partner in A. Near 1.0 = aligned.")
 
     B_aligned = copy.deepcopy(B)
     B_aligned.transform(reg.transformation)
 
     print("VIEW: A + B_aligned (after ICP)")
-    o3d.visualization.draw_geometries([A, B_aligned])
+    view([A, B_aligned])
 
     # 4) Merge
     merged = A + B_aligned
     merged = merged.voxel_down_sample(VOXEL)  # keep it lighter
 
     print("VIEW: merged cloud")
-    o3d.visualization.draw_geometries([merged])
+    view([merged])
 
     # 5) Mesh reconstruction
     mesh = poisson_mesh(merged, depth=POISSON_DEPTH, density_quantile=DENSITY_Q)
     print("VIEW: mesh (Poisson)")
-    o3d.visualization.draw_geometries([mesh])
+    view([mesh])
 
     # 6) Change map
     cmap = change_map(A, B_aligned, threshold=CHANGE_THRESH)
+    changed = int((np.asarray(cmap.colors)[:, 1] < 0.4).sum())
+    print(f"Changed points: {changed:,} of {len(cmap.points):,} "
+          f"({changed / len(cmap.points):.1%}), threshold {CHANGE_THRESH}")
     print("VIEW: change map (A colored by distance to B_aligned)")
-    o3d.visualization.draw_geometries([cmap])
+    view([cmap])
+
+    # 7) Save the results
+    o3d.io.write_point_cloud(str(output_path("twin_merged.ply")), merged)
+    o3d.io.write_triangle_mesh(str(output_path("twin_mesh.ply")), mesh)
+    o3d.io.write_point_cloud(str(output_path("twin_change_map.ply")), cmap)
+    print(f"Mesh: {len(mesh.triangles):,} triangles")
+    print(f"Saved twin_merged.ply, twin_mesh.ply, twin_change_map.ply -> {output_path('')}")
 
 
 if __name__ == "__main__":
